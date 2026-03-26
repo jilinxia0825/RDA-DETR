@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<project version="4">
+  <component name="WebServers">
+    <option name="servers">
+      <webServer id="0ad27143-7ce7-410d-9b6b-2d74f7f9a51e" name="R-RTDETR-dhead02">
+        <fileTransfer rootFolder="/home/jlx/Projects/R-RTDETR-dhead02" accessType="SFTP" host="115.156.87.149" port="22" sshConfigId="3f03e1de-7fbb-4b00-902f-f496f4adb459" sshConfig="jlx@115.156.87.149:22 password">
+          <advancedOptions>
+            <advancedOptions dataProtectionLevel="Private" passiveMode="true" shareSSLContext="true" />
+          </advancedOptions>
+        </fileTransfer>
+      </webServer>
+    </option>
+  </component>
+</project>

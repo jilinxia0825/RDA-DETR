@@ -1,0 +1,29 @@
+{
+  "nproc": 10,
+  "load_type": "dota",
+  "img_dirs": [
+    "/mnt/data/FAIR1M2.0_DOTA/train/images/"
+  ],
+  "ann_dirs": [
+    "/mnt/data/FAIR1M2.0_DOTA/train/labelTxt/"
+  ],
+  "sizes": [
+    800
+  ],
+  "gaps": [
+    200
+  ],
+  "rates": [
+    1.0
+  ],
+  "img_rate_thr": 0.6,
+  "iof_thr": 0.7,
+  "no_padding": false,
+  "padding_value": [
+    104,
+    116,
+    124
+  ],
+  "save_dir": "/mnt/data/FAIR1M2.0_DOTA/split_ss_fair1m20/train/",
+  "save_ext": ".png"
+}
