@@ -786,8 +786,10 @@ class TransformerDecoderLayer(nn.Module):
 
         # self attention
         self.agent_attention_cfg = agent_attention_cfg
+        self.mha_self_attn = nn.MultiheadAttention(
+            d_model, n_head, dropout=dropout, batch_first=True)
         if agent_attention_cfg is None:
-            self.self_attn = nn.MultiheadAttention(d_model, n_head, dropout=dropout, batch_first=True)
+            self.self_attn = self.mha_self_attn
 
         else:
             agent_num = agent_attention_cfg['agent_num']
@@ -847,7 +849,8 @@ class TransformerDecoderLayer(nn.Module):
                 attn_mask=None,
                 memory_mask=None,
                 query_pos_embed=None,
-                reference_angle=None):
+                reference_angle=None,
+                num_denoising=0):
 
         if getattr(self, "is_rot_deform_attn", False):
             assert reference_angle is not None, "`reference_angles` must be provided when `is_rot_deform_attn=True`"
@@ -862,10 +865,26 @@ class TransformerDecoderLayer(nn.Module):
         #         torch.zeros_like(attn_mask),
         #         torch.full_like(attn_mask, float('-inf'), dtype=tgt.dtype))
 
-        if self.agent_attention_cfg is not None:
+        if self.agent_attention_cfg is not None and num_denoising > 0:
+            dn_q = q[:, :num_denoising]
+            dn_k = k[:, :num_denoising]
+            dn_v = tgt[:, :num_denoising]
+            dn_attn_mask = None if attn_mask is None else attn_mask[:num_denoising, :num_denoising]
+            dn_tgt2, _ = self.mha_self_attn(
+                dn_q, dn_k, value=dn_v, attn_mask=dn_attn_mask)
+
+            match_q = q[:, num_denoising:]
+            match_k = k[:, num_denoising:]
+            match_v = tgt[:, num_denoising:]
+            if match_q.shape[1] > 0:
+                match_tgt2 = self.self_attn(match_q, match_k, value=match_v)
+                tgt2 = torch.cat([dn_tgt2, match_tgt2], dim=1)
+            else:
+                tgt2 = dn_tgt2
+        elif self.agent_attention_cfg is not None:
             tgt2 = self.self_attn(q, k, value=tgt)
         else:
-            tgt2, _ = self.self_attn(q, k, value=tgt, attn_mask=attn_mask)
+            tgt2, _ = self.mha_self_attn(q, k, value=tgt, attn_mask=attn_mask)
 
         tgt = tgt + self.dropout1(tgt2) # Add
         tgt = self.norm1(tgt) # Norm
@@ -942,7 +961,8 @@ class TransformerDecoder(nn.Module):
                 score_head,
                 query_pos_head,
                 attn_mask=None,
-                memory_mask=None):
+                memory_mask=None,
+                num_denoising=0):
         output = tgt
         dec_out_bboxes = []
         dec_out_logits = []
@@ -961,7 +981,8 @@ class TransformerDecoder(nn.Module):
 
             output = layer(output, ref_points_input, memory,
                            memory_spatial_shapes,
-                           attn_mask, memory_mask, query_pos_embed)
+                           attn_mask, memory_mask, query_pos_embed,
+                           num_denoising=num_denoising)
 
             # bbox_offsets = bbox_head[i](output)
             tmp = bbox_head[i](output)
@@ -1616,6 +1637,7 @@ class AnglePredTransformerDecoder(nn.Module):
                 angle_coder=None,
                 attn_mask=None,
                 memory_mask=None,
+                num_denoising=0,
                 # mask_self_attention_cfg=None
                 ):
         output = tgt
@@ -1641,7 +1663,9 @@ class AnglePredTransformerDecoder(nn.Module):
 
             layer_out = layer(output, ref_points_input, memory,
                            memory_spatial_shapes,
-                           attn_mask, memory_mask, query_pos_embed, reference_angle=ref_angle_input)
+                           attn_mask, memory_mask, query_pos_embed,
+                           reference_angle=ref_angle_input,
+                           num_denoising=num_denoising)
 
             if isinstance(layer_out, tuple):
                 output, layer_sampl_locs = layer_out

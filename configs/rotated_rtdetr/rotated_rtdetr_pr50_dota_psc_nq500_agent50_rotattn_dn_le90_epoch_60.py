@@ -13,7 +13,7 @@ model = dict(
             num_denoising=100,
             label_noise_ratio=0.5,
             box_noise_scale=1.0,
-            angle_noise_scale=0.1,
+            box_noise_type='xyxy',
         ),
         ref_points_trans_query=True,
         is_rot_deform_attn=True,
@@ -36,6 +36,7 @@ model = dict(
 )
 
 # learning policy
+
 lr_config = dict(policy='step', step=[45])
 runner = dict(type='EpochBasedRunner', max_epochs=60)
 
@@ -43,3 +44,4 @@ evaluation = dict(interval=1, metric='mAP', save_best='auto')
 
 find_unused_parameters = True
 work_dir = 'work_dirs/new_refine/'
+checkpoint_config = dict(interval=2)

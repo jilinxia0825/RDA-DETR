@@ -14,7 +14,7 @@ from ..utils.rtdetr_utils import get_contrastive_denoising_training_group
 from ..utils.rtdetr_utils import bias_init_with_prob
 
 from .rtdetr_model_utils import (MLP, TransformerDecoderLayer, get_proposal_pos_embed, AnglePredTransformerDecoder,
-                                 QueryRefineModule, DecoupleCrossAttnDecoderLayer, DecoupleCrossAttnDecoder,
+                                 DecoupleCrossAttnDecoderLayer, DecoupleCrossAttnDecoder,
                                  DecoupleMultiHeadDecoderLayer,DecoupleMultiHeadDecoder)
 
 from mmrotate.models.builder import ROTATED_HEADS
@@ -48,12 +48,10 @@ class RotatedRTDETRAnglePredHead(BaseDenseHead):
                  activation="relu",
                  num_reg_fcs=2,
                  dn_cfg=None,
-                 mask_self_attention_cfg=None,
                  agent_attention_cfg=None,
                  is_rot_deform_attn=False,
                  is_decouple_multihead=False,
                  is_output_sampl_locs=False,
-                 dqs_cfg=None,
                  is_decoupled_cross_attn=False,
                  is_refresh_loc=False,
                  learnt_init_query=False,
@@ -208,30 +206,13 @@ class RotatedRTDETRAnglePredHead(BaseDenseHead):
             self.decoder = AnglePredTransformerDecoder(hidden_dim, decoder_layer, num_decoder_layers, eval_idx,
                                                        is_output_sampl_locs=self.is_output_sampl_locs)
 
-        if query_refine_cfg is not None:
-
-            self.num_query_init = query_refine_cfg['num_query_init']
-            assert self.num_query_init > self.num_queries
-            self.is_linear_refine = query_refine_cfg['is_linear_refine']
-            self.is_pred_topk = query_refine_cfg['is_pred_topk']
-            if not self.is_linear_refine and not self.is_pred_topk:
-                raise ValueError("is_linear_refine and is_pred_topk cannot both be False in QueryRefineModule")
-            self.query_refine_module = QueryRefineModule(hidden_dim, decoder_layer, is_pred_topk=self.is_pred_topk,
-                                                         is_linear_refine=self.is_linear_refine)
-        self.query_refine_cfg = query_refine_cfg
-
-        if mask_self_attention_cfg is not None:
-            mask_self_attention_cfg['num_heads'] = nhead
-        self.mask_self_attention_cfg = mask_self_attention_cfg
-
-        self.dqs_cfg = dqs_cfg
-
         self.dn_cfg = dn_cfg
         if dn_cfg is not None:
             self.num_denoising = dn_cfg['num_denoising']
             self.label_noise_ratio = dn_cfg['label_noise_ratio']
             self.box_noise_scale = dn_cfg['box_noise_scale']
-            self.angle_noise_scale = dn_cfg['angle_noise_scale']
+            self.angle_noise_scale = dn_cfg.get('angle_noise_scale', 0.0)
+            self.box_noise_type = dn_cfg.get('box_noise_type', 'cxcywh')
 
         self.learnt_init_query = learnt_init_query
         self.ref_points_trans_query = ref_points_trans_query
@@ -299,12 +280,6 @@ class RotatedRTDETRAnglePredHead(BaseDenseHead):
 
         self.enc_bbox_head = copy.deepcopy(reg_boxes_branch)
         self.enc_angle_head = copy.deepcopy(reg_angles_branch)
-
-        if self.query_refine_cfg is not None:
-            self.query_refine_score_head = nn.Linear(self.hidden_dim, self.num_classes)
-            self.query_refine_bbox_head = MLP(self.hidden_dim, self.hidden_dim, 4, num_layers=3)
-            self.query_refine_angle_head = MLP(self.hidden_dim, self.hidden_dim, self.encode_size, num_layers=3)
-            self.query_refine_pos_head = MLP(4, 2 * self.hidden_dim, self.hidden_dim, num_layers=2)
 
         # decoder head
         self.dec_score_head = nn.ModuleList([
@@ -451,181 +426,6 @@ class RotatedRTDETRAnglePredHead(BaseDenseHead):
 
         return anchors, valid_mask
 
-    def _get_dqs_decoder_input(self,
-                           memory,
-                           spatial_shapes,
-                           level_start_index,
-                           denoising_class=None,
-                           denoising_bbox_unact=None):
-
-        bs, _, _ = memory.shape
-        # prepare input for decoder
-        if self.training or self.eval_spatial_size is None:
-            anchors, valid_mask = self._generate_anchors(spatial_shapes, device=memory.device)
-        else:
-            anchors, valid_mask = self.anchors.to(memory.device), self.valid_mask.to(memory.device)
-
-        # memory = torch.where(valid_mask, memory, 0)
-        expanded_valid_mask = valid_mask.expand(memory.size(0), -1, -1)
-        memory = memory.masked_fill(~expanded_valid_mask, float(0))
-        # memory = valid_mask.to(memory.dtype) * memory  # TODO fix type error for onnx export
-
-        output_memory = self.enc_output(memory)  # Linear层 + LayerNorm层
-
-        enc_outputs_class = self.enc_score_head(output_memory)  # Linear层
-        enc_outputs_coord_unact = self.enc_bbox_head(output_memory) + anchors
-        enc_outputs_angle_unact = self.enc_angle_head(output_memory)
-
-        if 'ACM' in self.coder_name or 'PSC' in self.coder_name:  # 判断是否包含 ACM 或 PSC
-            enc_angle_encode = torch.tanh(enc_outputs_angle_unact)  # (N, 2, H/4, W/4)
-        elif 'CSL' in self.coder_name:  # 判断是否包含 CSL
-            enc_angle_encode = torch.sigmoid(enc_outputs_angle_unact)  # (N, 2, H/4, W/4)
-        else:
-            enc_angle_encode = enc_outputs_angle_unact.clone()  # 默认情况，直接使用
-
-        topk = self.num_queries
-
-        nms_pre = self.dqs_cfg.pop('nms_pre', None)
-        if nms_pre is not None:
-            all_cls_scores = []
-            all_bbox_preds = []
-            all_angle_preds = []
-            all_keep_idx = []
-
-            for img_id in range(bs):
-                single_cls_score = enc_outputs_class[img_id, :]
-                single_bbox_pred = enc_outputs_coord_unact[img_id, :]
-                single_angle_pred = enc_angle_encode[img_id, :]
-
-                # 获取每个尺度的分类分数、框预测
-                cls_scores = []
-                bbox_preds = []
-                angle_preds = []
-                keep_idx = []
-
-                for lvl in range(len(level_start_index)):
-                    # 根据 level_start_index 来获取每个尺度的框和角度
-                    level_start = level_start_index[lvl]
-                    level_end = level_start_index[lvl + 1] if lvl + 1 < len(level_start_index) else None
-
-                    # 使用切片获取该尺度的分类分数、框预测和角度预测
-                    cls_score_lvl = single_cls_score[level_start:level_end]
-                    bbox_pred_lvl = single_bbox_pred[level_start:level_end]
-                    angle_pred_lvl = single_angle_pred[level_start:level_end]
-
-                    # 对每个尺度选出top_1000的框
-                    cls_score_maxval = cls_score_lvl.max(-1).values.sigmoid()  # 获取每个框的最大得分
-                    cls_score_sorted, cls_score_idx = cls_score_maxval.sort(descending=True, dim=0)
-
-                    # 如果当前尺度的框数小于 nms_pre，则只选择所有框
-                    nms_pre_selected = min(nms_pre, cls_score_lvl.size(0))  # 选择数量为 nms_pre 或当前框的数量
-                    cls_score_topk = cls_score_lvl.gather(dim=0,
-                                                          index=cls_score_idx[:nms_pre_selected].unsqueeze(-1).repeat(1,
-                                                                                                                      cls_score_lvl.size(
-                                                                                                                          -1)))
-                    # 获取当前尺度框的全局索引
-                    global_idx = level_start + cls_score_idx[:nms_pre_selected]  # 将局部索引转为全局索引
-
-                    bbox_pred_topk = bbox_pred_lvl[cls_score_idx[:nms_pre_selected]]
-                    angle_pred_topk = angle_pred_lvl[cls_score_idx[:nms_pre_selected]]
-
-                    # 保存每个尺度的分类分数、框预测、角度预测和keep_idx
-                    cls_scores.append(cls_score_topk)
-                    bbox_preds.append(bbox_pred_topk)
-                    angle_preds.append(angle_pred_topk)
-                    keep_idx.append(global_idx)
-
-                # 合并每个尺度的结果
-                all_cls_scores.append(torch.cat(cls_scores, dim=0))
-                all_bbox_preds.append(torch.cat(bbox_preds, dim=0))
-                all_angle_preds.append(torch.cat(angle_preds, dim=0))
-                all_keep_idx.append(torch.cat(keep_idx, dim=0))
-
-                # 将每张图像的结果合并
-            all_cls_scores = torch.stack(all_cls_scores, dim=0)
-            all_bbox_preds = torch.stack(all_bbox_preds, dim=0)
-            all_angle_preds = torch.stack(all_angle_preds, dim=0)
-            all_keep_idx = torch.stack(all_keep_idx, dim=0)
-        else:
-
-            all_cls_scores = enc_outputs_class
-            all_bbox_preds = enc_outputs_coord_unact
-            all_angle_preds = enc_angle_encode
-
-        # 进行NMS
-        final_bboxes = []
-        final_scores = []
-        final_angles = []
-        final_keep_idxs = []
-
-        for img_id in range(bs):
-            # 对每张图像的所有框进行nms，batched_nms函数返回保留下来的框、其对应的得分以及保留的索引
-            boxes = all_bbox_preds[img_id]
-            scores = all_cls_scores[img_id]
-            angles = all_angle_preds[img_id]
-
-            angles_decoded = self.angle_coder.decode(angles)
-            angles_decoded = angles_decoded.unsqueeze(-1)  # 变为 (num_boxes, 1)
-
-            # 合并 boxes 和 angles
-            # 通过将角度解码后的结果和边界框连接
-            combined_boxes = torch.cat((boxes, angles_decoded), dim=-1)  # 合并：boxes和角度
-
-            # 运行nms
-            _, select_idxs = batched_nms(combined_boxes, scores.max(-1).values.sigmoid(), torch.ones(len(scores)), self.dqs_cfg)
-
-            # 选择nms后的结果
-            final_bboxes.append(boxes[select_idxs])
-            final_scores.append(scores[select_idxs])
-            final_angles.append(angles[select_idxs])
-            if nms_pre is not None:
-                keep_idx = all_keep_idx[img_id]
-                final_keep_idxs.append(keep_idx[select_idxs])
-            else:
-                final_keep_idxs.append(select_idxs)
-
-        # 选择top_k个框送入decoder
-        # 每张图像选择 num_queries 个框
-        final_bboxes = [bboxes[:topk] for bboxes in final_bboxes]
-        final_scores = [scores[:topk] for scores in final_scores]
-        final_angles = [angles[:topk] for angles in final_angles]
-        final_keep_idxs = [idx[:topk] for idx in final_keep_idxs]
-
-        # 将最终的bbox、得分和标签合并为输出
-        enc_topk_bboxes = torch.stack(final_bboxes, dim=0)
-        enc_topk_logits = torch.stack(final_scores, dim=0)
-        enc_topk_angles_encode = torch.stack(final_angles, dim=0)
-        final_keep_idxs = torch.stack(final_keep_idxs, dim=0)
-
-        reference_points_unact = enc_topk_bboxes
-        enc_topk_bboxes = F.sigmoid(reference_points_unact)
-
-        reference_angle_encode = enc_topk_angles_encode
-
-        if self.learnt_init_query:
-            target = self.tgt_embed.weight.unsqueeze(0).tile([bs, 1, 1])
-
-        elif self.ref_points_trans_query:
-            target = self.pos_trans_norm(self.pos_trans(get_proposal_pos_embed(reference_points_unact.detach())))
-        # elif self.is_get_rotated_query:
-        #
-        #     target = self.get_rotated_query(output_memory, enc_topk_bboxes, enc_topk_angles_encode, final_keep_idxs, spatial_shapes, level_start_index)
-        else:
-            target = output_memory.gather(dim=1, \
-                                          index=final_keep_idxs.unsqueeze(-1).repeat(1, 1, output_memory.shape[-1]))
-
-        if denoising_bbox_unact is not None:
-            reference_points_unact = torch.concat(
-                    [denoising_bbox_unact[..., :4], reference_points_unact], 1)
-
-        if denoising_class is not None:
-            target = torch.concat([denoising_class, target], 1)
-
-        target = target.detach()  # object query
-
-        return target, reference_points_unact.detach(), reference_angle_encode.detach(), enc_topk_bboxes, enc_topk_logits, enc_topk_angles_encode
-
-
     def _get_decoder_input(self,
                            memory,
                            spatial_shapes,
@@ -652,11 +452,8 @@ class RotatedRTDETRAnglePredHead(BaseDenseHead):
 
         # enc_outputs_coord_unact_angle = self.enc_bbox_head(output_memory) + anchors  # MLP 相对偏移+初始预测值
 
-        if self.query_refine_cfg is not None:
-            _, topk_ind = torch.topk(enc_outputs_class.max(-1).values, self.num_query_init, dim=1)
 
-        else:
-            _, topk_ind = torch.topk(enc_outputs_class.max(-1).values, self.num_queries, dim=1)
+        _, topk_ind = torch.topk(enc_outputs_class.max(-1).values, self.num_queries, dim=1)
 
 
         reference_points_unact = enc_outputs_coord_unact.gather(dim=1, \
@@ -705,41 +502,20 @@ class RotatedRTDETRAnglePredHead(BaseDenseHead):
                                           index=topk_ind.unsqueeze(-1).repeat(1, 1, output_memory.shape[-1]))
             target = target.detach() # object query
 
-        if self.query_refine_cfg is not None:
-            target, refine_out_bboxes, refine_out_score, reference_angle_unact, reference_points_unact = self.query_refine_module(
-                target,
-                reference_points_unact,
-                reference_angle_unact,
-                memory,
-                spatial_shapes,
-                self.num_queries,
-                self.query_refine_bbox_head,
-                self.query_refine_score_head,
-                self.query_refine_angle_head,
-                self.query_refine_pos_head,
-            )
-
-            if 'ACM' in self.coder_name or 'PSC' in self.coder_name:  # 判断是否包含 ACM 或 PSC
-                refine_angle_encode = torch.tanh(reference_angle_unact)  # (N, 2, H/4, W/4)
-            elif 'CSL' in self.coder_name:  # 判断是否包含 CSL
-                refine_angle_encode = torch.sigmoid(reference_angle_unact)  # (N, 2, H/4, W/4)
-            else:
-                refine_angle_encode = reference_angle_unact.clone()  # 默认情况，直接使用
 
         if denoising_bbox_unact is not None:
             reference_points_unact = torch.concat(
                     [denoising_bbox_unact[..., :4], reference_points_unact], 1)
+            reference_angle_decode = torch.concat(
+                    [denoising_bbox_unact[..., 4], reference_angle_decode], 1)
 
         if denoising_class is not None:
             target = torch.concat([denoising_class, target], 1)
 
         target = target.detach()  # object query
 
-        if self.query_refine_cfg is not None:
-            return (target, reference_points_unact.detach(), reference_angle_unact.detach(), enc_topk_bboxes, enc_topk_logits,
-                    enc_topk_angle_encode, refine_out_bboxes, refine_out_score, refine_angle_encode)
-        else:
-            return target, reference_points_unact.detach(), reference_angle_decode, enc_topk_bboxes, enc_topk_logits, enc_topk_angle_encode
+
+        return target, reference_points_unact.detach(), reference_angle_decode, enc_topk_bboxes, enc_topk_logits, enc_topk_angle_encode
             # topk memory、      包含加噪部分的参考点坐标       不加噪的参考点坐标    topk 类别概率（置信度）
 
 
@@ -760,21 +536,19 @@ class RotatedRTDETRAnglePredHead(BaseDenseHead):
                                                          num_denoising=self.num_denoising,
                                                          label_noise_ratio=self.label_noise_ratio,
                                                          box_noise_scale=self.box_noise_scale,
-                                                         angle_noise_scale=self.angle_noise_scale)
+                                                         angle_noise_scale=self.angle_noise_scale,
+                                                         box_noise_type=self.box_noise_type,
+                                                         angle_coder=self.angle_coder)
         else:
             denoising_class, denoising_bbox_unact, attn_mask, dn_meta = None, None, None, None
 
-        if self.dqs_cfg is not None:
-            decoder_input = self._get_dqs_decoder_input(memory, spatial_shapes, level_start_index, denoising_class, denoising_bbox_unact)
-        else:
-            decoder_input = self._get_decoder_input(memory, spatial_shapes, denoising_class, denoising_bbox_unact)
+        decoder_input = self._get_decoder_input(memory, spatial_shapes, denoising_class, denoising_bbox_unact)
 
-        if self.query_refine_cfg is not None:
-            (target, init_ref_points_unact, init_reference_angle, enc_topk_bboxes, enc_topk_logits, enc_topk_angle_encode,
-             refine_topk_bboxes, refine_topk_logits, refine_topk_angle_encode) = decoder_input
+        (target, init_ref_points_unact, init_reference_angle, enc_topk_bboxes, enc_topk_logits, enc_topk_angle_encode) = decoder_input
 
-        else:
-            (target, init_ref_points_unact, init_reference_angle, enc_topk_bboxes, enc_topk_logits, enc_topk_angle_encode) = decoder_input
+        num_denoising = 0
+        if self.agent_attention_cfg is not None and dn_meta is not None:
+            num_denoising = dn_meta['dn_num_split'][0]
 
         # decoder
         decoder_output = self.decoder(
@@ -789,6 +563,7 @@ class RotatedRTDETRAnglePredHead(BaseDenseHead):
             self.dec_angle_head,
             self.angle_coder,
             attn_mask=attn_mask,
+            num_denoising=num_denoising,
             # mask_self_attention_cfg=self.mask_self_attention_cfg
         )
 
@@ -811,10 +586,6 @@ class RotatedRTDETRAnglePredHead(BaseDenseHead):
         if self.training and self.aux_loss:
             out['aux_outputs'] = self._set_aux_loss(out_logits[:-1], out_bboxes[:-1], out_angles[:-1])
             out['aux_outputs'].extend(self._set_aux_loss([enc_topk_logits], [enc_topk_bboxes], [enc_topk_angle_encode]))
-
-            if self.query_refine_cfg is not None:
-                out['aux_outputs'].extend(
-                    self._set_aux_loss([refine_topk_logits], [refine_topk_bboxes], [refine_topk_angle_encode]))
 
             if self.training and dn_meta is not None:
                 out['dn_aux_outputs'] = self._set_aux_loss(dn_out_logits, dn_out_bboxes, dn_out_angles)
@@ -1460,11 +1231,6 @@ class RotatedRTDETRAnglePredHead(BaseDenseHead):
             all_sampl_locs_cls=all_sampl_locs_cls,
         )
         return results_list
-
-
-
-
-
 
 
 

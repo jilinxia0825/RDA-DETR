@@ -15,14 +15,17 @@ def get_contrastive_denoising_training_group(gt_boxes,
                                              num_denoising=100,
                                              label_noise_ratio=0.5,
                                              box_noise_scale=1.0,
-                                             angle_noise_scale=-1):
-    """cnd"""
+                                             angle_noise_scale=-1,
+                                             angle_coder=None,
+                                             box_noise_type='cxcywh'):
     if num_denoising <= 0:
         return None, None, None, None
 
     num_gts = [len(labels) for labels in gt_labels]
     device = gt_labels[0].device
 
+    box_dim = gt_boxes[0].size(-1)
+    assert box_dim in (4, 5), f'gt_boxes last dim must be 4 or 5, but got {box_dim}'
     max_gt_num = max(num_gts)
     if max_gt_num == 0:
         return None, None, None, None
@@ -33,7 +36,7 @@ def get_contrastive_denoising_training_group(gt_boxes,
     bs = len(num_gts)
 
     input_query_class = torch.full([bs, max_gt_num], num_classes, dtype=torch.int32, device=device)
-    input_query_bbox = torch.zeros([bs, max_gt_num, 5], device=device) # gt_boxes now has 5 dimensions
+    input_query_bbox = torch.zeros([bs, max_gt_num, box_dim], device=device)
     pad_gt_mask = torch.zeros([bs, max_gt_num], dtype=torch.bool, device=device)
 
     for i in range(bs):
@@ -42,20 +45,23 @@ def get_contrastive_denoising_training_group(gt_boxes,
             input_query_class[i, :num_gt] = gt_labels[i]
             pad_gt_mask[i, :num_gt] = 1
 
-            # 获取当前图像的 img_meta
+            # 获取当前图像�?img_meta
             img_meta = img_metas[i]
 
-            # 使用 img_meta 中的 img_shape 进行归一化
+            # 使用 img_meta 中的 img_shape 进行归一�?
             img_h, img_w, _ = img_meta['img_shape']
-            factor = torch.tensor([img_w, img_h, img_w, img_h, 1], dtype=torch.float32, device=device).unsqueeze(0)
+            if box_dim == 4:
+                factor = torch.tensor([img_w, img_h, img_w, img_h], dtype=torch.float32, device=device).unsqueeze(0)
+            else:
+                factor = torch.tensor([img_w, img_h, img_w, img_h, 1], dtype=torch.float32, device=device).unsqueeze(0)
 
-            # 获取当前批次的 gt_boxes，形状为 (num_gt, 5)，其中包括 [cx, cy, w, h, angle]
+            # 获取当前批次�?gt_boxes，形状为 (num_gt, 5)，其中包�?[cx, cy, w, h, angle]
             bboxes = gt_boxes[i]
 
-            # 直接进行 box / factor 的操作，角度的因子为 1，保持原值不变
-            bboxes_normalized = bboxes / factor  # 这里每个维度都会除以对应的 factor
+            # 直接进行 box / factor 的操作，角度的因子为 1，保持原值不�?
+            bboxes_normalized = bboxes / factor  # 这里每个维度都会除以对应�?factor
 
-            # 更新归一化后的 gt_boxes
+            # 更新归一化后�?gt_boxes
             input_query_bbox[i, :num_gt] = bboxes_normalized
 
     # each group has positive and negative queries.
@@ -86,76 +92,63 @@ def get_contrastive_denoising_training_group(gt_boxes,
     #     rand_sign = torch.randint_like(input_query_bbox, 0, 2) * 2.0 - 1.0  # 噪声方向
     #     rand_part = torch.rand_like(input_query_bbox)
     #     rand_part = (rand_part + 1.0) * negative_gt_mask + rand_part * (
-    #                 1 - negative_gt_mask)  # 对负样本随机噪声增加一个固定偏移量（+1.0），让负样本的噪声强度更大,正样本的随机噪声不变
-    #     rand_part *= rand_sign  # 将噪声的方向随机化为正或负
+    #                 1 - negative_gt_mask)  # 对负样本随机噪声增加一个固定偏移量�?1.0），让负样本的噪声强度更�?正样本的随机噪声不变
+    #     rand_part *= rand_sign  # 将噪声的方向随机化为正或�?
     #     rand_part = rand_part[..., :4]
     #     known_bbox += rand_part * diff  # 施加噪声
-    #     known_bbox.clip_(min=0.0, max=1.0)  # 对边界框进行裁剪，确保其值在合法范围内 [0, 1]
-    #     input_query_bbox[..., :4] = box_xyxy_to_cxcywh(known_bbox)  # 从 xyxy 格式转换为 cxcywh 格式
+    #     known_bbox.clip_(min=0.0, max=1.0)  # 对边界框进行裁剪，确保其值在合法范围�?[0, 1]
+    #     input_query_bbox[..., :4] = box_xyxy_to_cxcywh(known_bbox)  # �?xyxy 格式转换�?cxcywh 格式
     #     input_query_bbox[..., :4] = inverse_sigmoid(input_query_bbox[..., :4])  # 反激活函数处理ls
 
     if box_noise_scale > 0:
-        cx, cy, w, h = input_query_bbox[..., :4].unbind(dim=-1)
-        # 计算加噪声的中心点差异：w/2 和 h/2 的噪声比例
-        center_diff = torch.stack([w * 0.5, h * 0.5], dim=-1) * box_noise_scale  # 对中心点加噪，λ * w/2 和 λ * h/2
-        # 计算加噪声的尺寸差异：w 和 h 的噪声比例
-        size_diff = torch.stack([w, h], dim=-1) * box_noise_scale  # 对尺寸加噪，λ * w 和 λ * h
-        rand_sign = torch.randint_like(input_query_bbox[..., :4], 0, 2) * 2.0 - 1.0  # 噪声方向
-        # 随机生成噪声强度，并根据样本类型进行调整
+        assert box_noise_type in ('cxcywh', 'xyxy'), f'Unsupported box_noise_type: {box_noise_type}'
+        rand_sign = torch.randint_like(input_query_bbox[..., :4], 0, 2) * 2.0 - 1.0
         rand_part = torch.rand_like(input_query_bbox[..., :4])
-        # 对负样本噪声强度增加偏移量 (+1.0)，使得负样本的噪声更大
         rand_part = (rand_part + 1.0) * negative_gt_mask + rand_part * (1 - negative_gt_mask)
-        # 随机化噪声的方向（正或负）
         rand_part *= rand_sign
 
-        # 对中心点 (cx, cy) 添加扰动
-        rand_part_center = rand_part[..., :2]  # 只考虑对中心点的扰动
+        if box_noise_type == 'xyxy':
+            known_bbox = box_cxcywh_to_xyxy(input_query_bbox[..., :4])
+            diff = torch.tile(input_query_bbox[..., 2:4] * 0.5, [1, 1, 2]) * box_noise_scale
+            known_bbox += rand_part * diff
+            known_bbox = known_bbox.clamp(min=0.0, max=1.0)
+            input_query_bbox[..., :4] = box_xyxy_to_cxcywh(known_bbox)
+        else:
+            cx, cy, w, h = input_query_bbox[..., :4].unbind(dim=-1)
+            center_diff = torch.stack([w * 0.5, h * 0.5], dim=-1) * box_noise_scale
+            size_diff = torch.stack([w, h], dim=-1) * box_noise_scale
+            rand_part_center = rand_part[..., :2]
+            rand_part_size = rand_part[..., 2:]
+            cx_new = cx + rand_part_center[..., 0] * center_diff[..., 0]
+            cy_new = cy + rand_part_center[..., 1] * center_diff[..., 1]
+            w_new = w + rand_part_size[..., 0] * size_diff[..., 0]
+            h_new = h + rand_part_size[..., 1] * size_diff[..., 1]
+            cx_new = cx_new.clamp(min=0.0, max=1.0)
+            cy_new = cy_new.clamp(min=0.0, max=1.0)
+            w_new = w_new.clamp(min=0.0, max=1.0)
+            h_new = h_new.clamp(min=0.0, max=1.0)
+            input_query_bbox[..., :4] = torch.stack([cx_new, cy_new, w_new, h_new], dim=-1)
 
-        # 对尺寸（w, h）添加扰动
-        rand_part_size = rand_part[..., 2:]  # 只考虑对尺寸的扰动
+        input_query_bbox[..., :4] = inverse_sigmoid(input_query_bbox[..., :4])
 
-        # 施加噪声到中心点 (cx, cy)
-        cx_new = cx + rand_part_center[..., 0] * center_diff[..., 0]
-        cy_new = cy + rand_part_center[..., 1] * center_diff[..., 1]
-
-        # 施加噪声到尺寸 (w, h)
-        w_new = w + rand_part_size[..., 0] * size_diff[..., 0]
-        h_new = h + rand_part_size[..., 1] * size_diff[..., 1]
-
-        # 将噪声后的中心点裁剪到合法范围 [0, 1]
-        cx_new = cx_new.clamp(min=0.0, max=1.0)
-        cy_new = cy_new.clamp(min=0.0, max=1.0)
-
-        # 将噪声后的尺寸裁剪到合法范围 [0, 1]
-        w_new = w_new.clamp(min=0.0, max=1.0)
-        h_new = h_new.clamp(min=0.0, max=1.0)
-
-        # 将修改后的中心点和宽度/高度合并回去
-        input_query_bbox[..., :4] = torch.stack([cx_new, cy_new, w_new, h_new], dim=-1)
-
-        # 反激活函数处理 (cx, cy) 部分
-        input_query_bbox[..., :4] = inverse_sigmoid(input_query_bbox[..., :4])  # 对中心点做反激活
-
-
-    if angle_noise_scale > 0:
-        # 对角度进行噪声处理
+    if box_dim == 5 and angle_noise_scale > 0:
         known_angle = input_query_bbox[..., 4].unsqueeze(-1)
         rand_sign = torch.randint_like(
             known_angle, low=0, high=2, dtype=torch.float32)
         rand_sign = rand_sign * 2.0 - 1.0
         rand_part = torch.rand_like(known_angle)
-        rand_part = (rand_part + 1.0) * negative_gt_mask + rand_part * (
-                1 - negative_gt_mask)
-        # rand_part[negative_gt_mask] += 1.0
+        rand_part = rand_part * positive_gt_mask.unsqueeze(-1)
         rand_part *= rand_sign
-        known_angle += \
-            torch.mul(rand_part, known_angle).cuda() * angle_noise_scale
-        # 限制角度范围在 [-π/2, π/2] 之间
-        known_angle = torch.fmod(known_angle + math.pi, 2 * math.pi) - math.pi  # 限制到 [0, 2π] 范围
-        known_angle = torch.clamp(known_angle, min=-math.pi / 2, max=math.pi / 2)  # 再限制到 [-π/2, π/2] 范围
+        angle_noise = rand_part * angle_noise_scale * (math.pi / 2)
+        known_angle += angle_noise
+        if angle_coder is not None and hasattr(angle_coder, 'check_angle'):
+            known_angle = angle_coder.check_angle(known_angle)
+        else:
+            known_angle = torch.fmod(known_angle + math.pi, 2 * math.pi) - math.pi
+            known_angle = torch.clamp(known_angle, min=-math.pi / 2, max=math.pi / 2)
         input_query_bbox[..., 4] = known_angle.squeeze(-1)
 
-    input_query_class = class_embed(input_query_class)  # 拿着标签类别数值 从 embedding matrix 中查找对应的 向量表达
+    input_query_class = class_embed(input_query_class)  # 拿着标签类别数�?�?embedding matrix 中查找对应的 向量表达
 
     tgt_size = num_denoising + num_queries
     # attn_mask = torch.ones([tgt_size, tgt_size], device=device) < 0
@@ -167,7 +160,7 @@ def get_contrastive_denoising_training_group(gt_boxes,
     for i in range(num_group):
         if i == 0:
             attn_mask[max_gt_num * 2 * i: max_gt_num * 2 * (i + 1),
-            max_gt_num * 2 * (i + 1): num_denoising] = True  # 看不到除自己以外的group；
+            max_gt_num * 2 * (i + 1): num_denoising] = True  # 看不到除自己以外的group�?
         if i == num_group - 1:
             attn_mask[max_gt_num * 2 * i: max_gt_num * 2 * (i + 1), :max_gt_num * i * 2] = True
         else:
@@ -209,7 +202,7 @@ def deformable_attention_core_func(value, value_spatial_shapes, sampling_locatio
 
     split_shape = [h * w for h, w in value_spatial_shapes]
     value_list = value.split(split_shape, dim=1)
-    sampling_grids = 2 * sampling_locations - 1  # 将[0, 1] 范围内的坐标转换到 [-1, 1]
+    sampling_grids = 2 * sampling_locations - 1  # 将[0, 1] 范围内的坐标转换�?[-1, 1]
     sampling_value_list = []
     for level, (h, w) in enumerate(value_spatial_shapes):
         # N_, H_*W_, M_, D_ -> N_, H_*W_, M_*D_ -> N_, M_*D_, H_*W_ -> N_*M_, D_, H_, W_
@@ -278,3 +271,4 @@ def get_activation(act: str, inpace: bool = True):
         m.inplace = inpace
 
     return m
+

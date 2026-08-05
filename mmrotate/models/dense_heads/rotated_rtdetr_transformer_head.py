@@ -162,6 +162,7 @@ class RotatedRTDETRTransformerHead(BaseDenseHead):
             self.num_denoising = dn_cfg['num_denoising']
             self.label_noise_ratio = dn_cfg['label_noise_ratio']
             self.box_noise_scale = dn_cfg['box_noise_scale']
+            self.box_noise_type = dn_cfg.get('box_noise_type', 'cxcywh')
 
         self.learnt_init_query = learnt_init_query
         self.ref_points_trans_query = ref_points_trans_query
@@ -413,10 +414,11 @@ class RotatedRTDETRTransformerHead(BaseDenseHead):
                                                          img_metas,
                                                          self.num_classes,
                                                          self.num_queries,
-                                                         self.denoising_class_embed,
-                                                         num_denoising=self.num_denoising,
-                                                         label_noise_ratio=self.label_noise_ratio,
-                                                         box_noise_scale=self.box_noise_scale, )
+                                                        self.denoising_class_embed,
+                                                        num_denoising=self.num_denoising,
+                                                        label_noise_ratio=self.label_noise_ratio,
+                                                        box_noise_scale=self.box_noise_scale,
+                                                        box_noise_type=self.box_noise_type)
         else:
             denoising_class, denoising_bbox_unact, attn_mask, dn_meta = None, None, None, None
 
@@ -940,7 +942,6 @@ class RotatedRTDETRTransformerHead(BaseDenseHead):
             rescale=rescale
         )
         return results_list
-
 
 
 

@@ -235,6 +235,11 @@ class PSCCoder(BaseBBoxCoder):
         angle_pred = phase / 2
         return angle_pred
 
+    @staticmethod
+    def check_angle(angle_targets: Tensor) -> Tensor:
+        angle_targets = torch.fmod(angle_targets + math.pi, 2 * math.pi) - math.pi
+        return torch.clamp(angle_targets, min=-math.pi / 2, max=math.pi / 2)
+
 @ROTATED_BBOX_CODERS.register_module()
 class ACMCoder(BaseBBoxCoder):
     """Angle Correct Moule (ACM) Coder.
