@@ -7,10 +7,13 @@
 .vscode/
 
 work_dirs/
+tools/work_dirs/
+NaN_Image/
 outputs/
 runs/
 logs/
 *.log
+*.log.json
 
 *.pth
 *.pt
@@ -23,3 +26,4 @@ logs/
 
 .DS_Store
 Thumbs.db
+~$*.docx
